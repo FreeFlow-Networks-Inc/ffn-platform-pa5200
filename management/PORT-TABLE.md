@@ -119,7 +119,11 @@ guard already demands).
   start` for ports 2 to 24, the WAN forwarding owner for port 1 with its
   fabric readback and policy-barrier drain as before), pushes the table,
   waits for the attached rows to run, and withdraws the CP owner of a port
-  that did not come up or is no longer `l3`. One request per commit.
+  that did not come up or is no longer `l3`. One request per commit. A CP
+  owner whose state cannot be read (its hardware lock is busy, say) is asked
+  again for a few seconds. If it still does not answer, the commit reports it:
+  a port the table already holds as `l3` keeps its row, and any other stays
+  down.
 * `apply {"operation": "attach"|"detach", "port", ...}` keeps the per-port
   path for the WebUI's physical-port and WAN pages.
 * `apply {"operation": "activate"|"deactivate"|"recover", "group", ...}`
