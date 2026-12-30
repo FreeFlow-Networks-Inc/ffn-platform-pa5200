@@ -60,22 +60,14 @@ def enable_unit(name,unit_text,system=Path('/etc/systemd/system')):
     return made
 
 
-def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--identity',required=True)
-    args=parser.parse_args()
-    identity=Path(args.identity)
-    if os.geteuid()!=0 or not identity.is_absolute() or not identity.is_file():
-        raise SystemExit('root and an existing absolute SSH identity path required')
-    if any(c in str(identity) for c in '\n\r%:"') or any(c.isspace() for c in str(identity)):
-        raise SystemExit('identity path contains systemd syntax')
-    extension=Path('/opt/ffn-platforms/pa5200-management')
-    if json.loads((extension/'extension.json').read_text())['id']!='pa5200':
-        raise SystemExit('PA5200 extension must be selected')
-    config=Path('/etc/ffn/planes/mp.json')
-    worker=json.loads(config.read_text())
-    if worker.get('role')!='mp' or worker.get('peer'):
-        raise SystemExit('local MP execution worker required')
+def register_controllers(worker,extension):
+    """Add this platform's controllers, and how long each may run, to the MP worker's configuration.
+
+    The daemon enforces these limits and has a maximum of its own: core ffn_planed.py does not
+    start on more than MAX_TIMEOUT (110 s), because a controller must finish before the relay
+    (120 s) and the client (125 s) waiting on it give up. On 2026-10-21 the 150 s written here
+    for the port sync kept the MP daemon from starting, so no port could be attached and both
+    link feeds went silent."""
     worker['commands']['hardware']={a:['/opt/ffn-ngfw-v2/venv/bin/python',str(extension/'hardware_control.py'),a]
                                      for a in ('status','validate','apply')}
     worker['commands']['fe100-policy']={a:['/opt/ffn-ngfw-v2/venv/bin/python',str(extension/'daemon_backend.py'),'fe100-policy',a]
@@ -87,7 +79,7 @@ def main():
     # One resource for every faceplate port (PORT-TABLE.md): the commit's sync is one request that
     # starts the CP owners, pushes the table to ffn-portd and waits for the rows to attach.
     worker['commands']['ports']={a:['/opt/ffn-ngfw-v2/venv/bin/python',str(extension/'ports_backend.py'),a] for a in ('status','lookup','validate','apply')}
-    worker.setdefault('timeouts',{})['ports']={a:(150 if a=='apply' else 60) for a in ('status','lookup','validate','apply')}
+    worker.setdefault('timeouts',{})['ports']={a:(100 if a=='apply' else 60) for a in ('status','lookup','validate','apply')}
     worker['commands']['front-traffic']={'status':['/opt/ffn-ngfw-v2/venv/bin/python',str(extension/'daemon_backend.py'),'front-traffic','status']}
     worker['commands']['lldp']={a:['/opt/ffn-ngfw-v2/venv/bin/python',str(extension/'daemon_backend.py'),'lldp',a] for a in ('status','validate','apply')}
     # Device > Setup > Interfaces reads and applies the MP's own ports through the controller
@@ -108,6 +100,25 @@ def main():
                                           for a in ('status','validate','apply')}
     for resource,actions in [('nat',('status','validate','apply')),('security',('status','validate','apply')),('dataplane-tools',('status',))]:
         worker['commands'][resource]={a:['/opt/ffn-ngfw-v2/venv/bin/python',str(extension/'nat_backend.py'),resource,a] for a in actions}
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--identity',required=True)
+    args=parser.parse_args()
+    identity=Path(args.identity)
+    if os.geteuid()!=0 or not identity.is_absolute() or not identity.is_file():
+        raise SystemExit('root and an existing absolute SSH identity path required')
+    if any(c in str(identity) for c in '\n\r%:"') or any(c.isspace() for c in str(identity)):
+        raise SystemExit('identity path contains systemd syntax')
+    extension=Path('/opt/ffn-platforms/pa5200-management')
+    if json.loads((extension/'extension.json').read_text())['id']!='pa5200':
+        raise SystemExit('PA5200 extension must be selected')
+    config=Path('/etc/ffn/planes/mp.json')
+    worker=json.loads(config.read_text())
+    if worker.get('role')!='mp' or worker.get('peer'):
+        raise SystemExit('local MP execution worker required')
+    register_controllers(worker,extension)
     backup=Path('/var/backups/ffn/control-channel-'+str(time.time_ns()))
     def write(path,data,mode=0o644):
         path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)

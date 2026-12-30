@@ -168,6 +168,8 @@ jobs:
         run: cd management && python3 -m unittest test_copper_forwarding test_daemon_backend
       - name: route-link feed recovery and the tracked-routes check (2026-10-20 outage)
         run: cd management && python3 -m unittest test_route_link_feed test_tracked_routes
+      - name: control channel installer (time limits the plane daemon starts on)
+        run: cd management && python3 -m unittest test_install_control_channel
       - name: aggregate control lock contention
         run: cd management && python3 -m unittest test_aggregate_heartbeat
       - name: WAN qualification lifecycle and DHCP wire validation

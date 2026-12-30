@@ -63,6 +63,11 @@ after verifying there are no unresolved or active worker requests. Configd's
 platform adapter is reloaded on its next reconcile; this rollout need not
 reapply running configuration. No BCM restart or appliance reboot is needed.
 
+The installer also sets how long some of these resources may run. The MP worker
+does not start on a limit above 110 seconds (`MAX_TIMEOUT` in the core's
+`ffn_planed.py`), and without the worker there are no port, route or policy
+operations, so `test_install_control_channel` holds every limit to that.
+
 Software tests: `test_control_agents`, `test_hardware_control`,
 `test_hardware_harness`, `test_configd_applier`, `test_policy_guard`, and
 `management/test_ui.cjs`. The core also tests the actual socket, journal and
