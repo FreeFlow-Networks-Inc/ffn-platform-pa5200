@@ -31,6 +31,7 @@ from aggregate_activation import CP,DP
 RUNNING=Path('/var/lib/ffn-ngfw/config/running-config.xml')
 PORTS=range(1,25)
 ATTACH_WAIT=12          # seconds the sync waits for the daemon to attach every l3 row
+CP_WAIT=6               # seconds the sync keeps asking a CP owner whose state it could not read
 POLL=0.5
 CP_PORT=('if [ -x /usr/local/sbin/ffn-portctl ]; then exec /usr/local/sbin/ffn-portctl %s; fi; '
          'exec python3 /usr/local/sbin/ffn_physical_forwarding.py %s')
@@ -116,6 +117,25 @@ def cp_port_state(port,call):
                 pending=state.get('pending'),state=state,raw=cp)
 
 
+def cp_port_states(ports,call):
+    """({port: state}, {port: why it could not be read}) for these ports' CP owners.
+
+    The WAN owner gives up on the CP's hardware lock after one second, so a read fails
+    whenever another control operation holds it for longer. That says nothing about the
+    port. Every port is asked once, then the ones that did not answer are asked again
+    for CP_WAIT: a CP that is down costs the sync that and one more call."""
+    states={};errors={};deadline=None
+    while True:
+        for port in [p for p in ports if p not in states]:
+            if deadline is not None and time.monotonic()>=deadline:return states,errors
+            try:states[port]=cp_port_state(port,call);errors.pop(port,None)
+            except (RuntimeError,ValueError,KeyError) as error:
+                errors[port]='CP owner unavailable: '+str(error)[:300]
+        if not errors:return states,errors
+        if deadline is None:deadline=time.monotonic()+CP_WAIT
+        time.sleep(POLL)
+
+
 def cp_port_start(port,cp,dp_boot,call):
     """Start the CP owner of one port for this DP boot; returns the CP's readback."""
     if port==1:
@@ -190,14 +210,16 @@ def sync(payload,call=remote,drain=None):
     if payload['running_revision']!=hashlib.sha256(raw).hexdigest():raise ValueError('Running configuration changed; refresh')
     before=dp_table(call);boot=before['boot_id']
     if type(payload['revision']) is not int or payload['revision']!=before.get('revision',0):raise ValueError('Port table revision changed; refresh')
-    rows=desired_table(raw);errors={};started={}
-    cp={};want_l3=[p for p in PORTS if rows[p]['mode']=='l3']
-    for port in PORTS:
-        have=(before['ports'].get(str(port)) or {})
-        if rows[port]['mode']=='l3' or have.get('desired')=='l3' or have.get('attached'):
-            try:cp[port]=cp_port_state(port,call)
-            except (RuntimeError,ValueError,KeyError) as error:
-                errors[port]='CP owner unavailable: '+str(error)[:300]
+    rows=desired_table(raw);started={}
+    want_l3=[p for p in PORTS if rows[p]['mode']=='l3']
+    held={p:before['ports'].get(str(p)) or {} for p in PORTS}
+    cp,errors=cp_port_states([p for p in PORTS if rows[p]['mode']=='l3' or held[p].get('desired')=='l3' or held[p].get('attached')],call)
+    # A port whose CP owner could not be read keeps the layer-3 row the table already
+    # holds: withdrawing it took a working port, the WAN included, down over a busy lock
+    # until the next commit. It is never brought up on that evidence, and a row the
+    # configuration no longer makes layer 3 is still withdrawn.
+    keep={p for p in errors if rows[p]['mode']=='l3' and held[p].get('desired')=='l3'}
+    for port in keep:errors[port]+='; the port was left as it was'
     # Port 1's attachment changing drains the policy barrier first, as the WAN owner always did.
     wan_changes=rows[1]['mode']!=(before['ports'].get('1') or {}).get('desired','disabled')
     if wan_changes and drain is not None:drain(json.dumps(dict(operation='sync',running_revision=payload['running_revision']),sort_keys=True).encode())
@@ -206,7 +228,7 @@ def sync(payload,call=remote,drain=None):
         if cp_started_for(cp[port],boot):continue
         try:cp[port]['raw']=cp_port_start(port,cp[port],boot,call);started[port]=cp[port]
         except (RuntimeError,ValueError,KeyError) as error:errors[port]='CP owner: '+str(error)[:300]
-    push={port:(rows[port] if port not in errors else {'mode':'disabled'}) for port in PORTS}
+    push={port:(rows[port] if port not in errors or port in keep else {'mode':'disabled'}) for port in PORTS}
     reply=call('dp','table-apply',table_request(push,boot,payload['running_revision']))
     if not reply.get('ok'):raise RuntimeError('DP refused the port table: '+str(reply.get('error'))[:300])
     for key,reason in (reply.get('rejected') or {}).items():errors[int(key)]='DP: '+str(reason)[:300]

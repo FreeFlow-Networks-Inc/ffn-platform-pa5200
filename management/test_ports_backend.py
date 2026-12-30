@@ -40,8 +40,9 @@ class TableTests(unittest.TestCase):
 
 class Planes:
     """CP owners and the DP daemon as the sync sees them, recording every call in order."""
-    def __init__(self,attach=(1,5),wan_pending=False,cp_enabled=()):
+    def __init__(self,attach=(1,5),wan_pending=False,cp_enabled=(),busy=None):
         self.calls=[];self.attach=set(attach);self.wan_pending=wan_pending;self.cp_enabled=set(cp_enabled)
+        self.busy=dict(busy or {})        # {port: how many more status reads find the CP's hardware lock held}
         self.revision=4;self.pushed=None;self.drained=[]
     def table(self):
         rows={}
@@ -53,6 +54,9 @@ class Planes:
         return dict(owner='ffn-portd',boot_id=BOOT,revision=self.revision,ports=rows,aggregates={})
     def __call__(self,role,operation,payload):
         self.calls.append((role,operation))
+        if operation in ('port-status','wan-status') and self.busy.get(payload.get('port',1),0)>0:
+            self.busy[payload.get('port',1)]-=1
+            raise RuntimeError('cp %s failed: ffn_aggregate_hardware.HardwareBusy: Aggregate hardware lock busy'%operation)
         if (role,operation)==('dp','table-status'):return self.table()
         if (role,operation)==('dp','table-apply'):
             assert payload['boot_id']==BOOT and len(payload['ports'])==24,payload
@@ -73,6 +77,10 @@ class Planes:
             self.cp_enabled.add(1);return dict(revision=payload['revision']+1,ready={'1':True})
         if (role,operation)==('cp','wan-stop'):self.cp_enabled.discard(1);return dict(revision=payload['revision']+1,ready={'1':False})
         raise AssertionError('unexpected call %s/%s'%(role,operation))
+    def running(self,*ports):
+        """These ports are layer 3 in the table, attached on the DP and redirected on the CP."""
+        self.pushed={str(p):({'mode':'l3'} if p in ports else {'mode':'disabled'}) for p in range(1,25)}
+        self.attach.update(ports);self.cp_enabled.update(ports);return self
     def drain(self,data):self.calls.append(('mp','drain'));self.drained.append(json.loads(data));return {'drained':True}
 
 
@@ -80,7 +88,7 @@ class SyncTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.running=Path(self.tmp.name)/'running-config.xml';self.running.write_text(XML)
-        for name,value in [('RUNNING',self.running),('ATTACH_WAIT',0.3),('POLL',0.01)]:
+        for name,value in [('RUNNING',self.running),('ATTACH_WAIT',0.3),('CP_WAIT',0.05),('POLL',0.01)]:
             p=patch.object(backend,name,value);p.start();self.addCleanup(p.stop)
         self.payload=dict(operation='sync',running_revision=hashlib.sha256(self.running.read_bytes()).hexdigest(),revision=4)
 
@@ -112,6 +120,60 @@ class SyncTests(unittest.TestCase):
         self.assertGreater(planes.calls.index(('cp','port-stop')),planes.calls.index(('dp','table-apply')))
         self.assertEqual([c for c in planes.calls if c[1] in ('port-start','wan-start')],[])   # owners already in step: nothing restarted
         self.assertNotIn(('mp','drain'),planes.calls)                                            # port 1 did not change
+
+    def test_a_working_port_survives_a_cp_owner_that_cannot_be_read(self):
+        """The WAN owner answers "lock busy" after one second of another control operation.
+        That is no reason to take the internet link down until the next commit."""
+        for port in (1,5):
+            with self.subTest(port=port):
+                planes=Planes(busy={port:10**6}).running(1,4,5)
+                result=backend.sync(self.payload,planes,planes.drain)
+                self.assertEqual(planes.pushed[str(port)],{'mode':'l3'})
+                self.assertEqual(result['attached'],[1,4,5]);self.assertEqual(planes.cp_enabled,{1,4,5})
+                # The commit still says what it could not confirm.
+                self.assertFalse(result['applied']);self.assertEqual(list(result['errors']),['ethernet1/%d'%port])
+                self.assertRegex(result['errors']['ethernet1/%d'%port],'lock busy; the port was left as it was$')
+                self.assertEqual({c for c in planes.calls if c[0]=='cp'},{('cp','wan-status'),('cp','port-status')})   # nothing started or stopped
+
+    def test_a_cp_owner_that_answers_the_second_time_is_not_an_error(self):
+        # A replay after a DP reboot: the table is empty, so there is no attachment to keep.
+        planes=Planes(attach=(1,4,5),busy={1:2,4:1})
+        with patch.object(backend,'CP_WAIT',10):result=backend.sync(self.payload,planes,planes.drain)
+        self.assertEqual((result['errors'],result['applied'],result['attached']),({},True,[1,4,5]))
+        self.assertEqual(planes.cp_enabled,{1,4,5})
+        # only the ports that did not answer are asked again
+        reads=[c[1] for c in planes.calls if c[1] in ('port-status','wan-status')]
+        self.assertEqual(reads,['wan-status','port-status','port-status','wan-status','port-status','wan-status'])
+
+    def test_an_unreadable_cp_owner_never_brings_a_port_up(self):
+        planes=Planes(attach=(1,4,5),busy={5:10**6}).running(1,4)
+        result=backend.sync(self.payload,planes,planes.drain)
+        self.assertEqual(planes.pushed['5'],{'mode':'disabled'});self.assertEqual(result['attached'],[1,4])
+        self.assertRegex(result['errors']['ethernet1/5'],'CP owner unavailable: .*lock busy$')
+        self.assertNotIn(5,planes.cp_enabled)
+
+    def test_an_unreadable_cp_owner_never_keeps_a_port_the_configuration_removed(self):
+        # 3 is link-state down now and 21 is an aggregate member; both were layer 3.
+        planes=Planes(busy={3:10**6,21:10**6}).running(1,3,4,5,21)
+        result=backend.sync(self.payload,planes,planes.drain)
+        self.assertEqual((planes.pushed['3'],planes.pushed['21']),({'mode':'disabled'},{'mode':'disabled'}))
+        self.assertEqual(result['attached'],[1,4,5]);self.assertEqual(sorted(result['errors']),['ethernet1/21','ethernet1/3'])
+        self.assertNotIn('left as it was',''.join(result['errors'].values()))
+
+    def test_a_silent_cp_is_asked_for_a_bounded_time(self):
+        now=[0.0]
+        def sleep(seconds):now[0]+=seconds
+        class Slow(Planes):
+            def __call__(self,role,operation,payload):
+                if role=='cp':now[0]+=5                 # ssh's ConnectTimeout, for each port
+                return super().__call__(role,operation,payload)
+        planes=Slow(busy={p:10**6 for p in (1,4,5)}).running(1,4,5)
+        with patch.object(backend.time,'monotonic',lambda:now[0]),patch.object(backend.time,'sleep',sleep),patch.object(backend,'CP_WAIT',6):
+            result=backend.sync(self.payload,planes,planes.drain)
+        # Each port once (15 s), then again for CP_WAIT: port 1 first, whatever the first pass cost.
+        self.assertEqual([c[1] for c in planes.calls if c[0]=='cp'],['wan-status','port-status','port-status','wan-status','port-status'])
+        self.assertLessEqual(now[0],15+6+5)
+        self.assertEqual(result['attached'],[1,4,5])
 
     def test_wan_redirect_from_another_lifetime_is_recovered_before_the_start(self):
         planes=Planes(attach=(1,4,5),wan_pending=True)
